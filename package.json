@@ -1,0 +1,61 @@
+{
+  "name": "magpie-plugin-xingchi",
+  "version": "1.0.0",
+  "description": "magpie provider plugin: 星驰 (api.xingchiapi.com) OpenAI Responses 网关，支持浏览器登录、每日签到与自动抽奖",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "browser.mjs",
+    "lib/chrome-login.mjs",
+    "history.mjs",
+    "turn-limits.mjs",
+    "stream-limits.mjs",
+    "recovery.mjs",
+    "examples/codex-handoff.hooks.json",
+    "README.md",
+    "LICENSE",
+    "icon.svg"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "xingchi",
+    "provider",
+    "checkin",
+    "magpie-plugin"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/postdare/magpie-plugin-xingchi.git"
+  },
+  "bugs": {
+    "url": "https://github.com/postdare/magpie-plugin-xingchi/issues"
+  },
+  "homepage": "https://github.com/postdare/magpie-plugin-xingchi#readme",
+  "magpie": {
+    "icon": "https://raw.githubusercontent.com/postdare/magpie-plugin-xingchi/main/icon.svg",
+    "name": "星驰 Xingchi",
+    "summary": {
+      "en": "Xingchi (api.xingchiapi.com) OpenAI Responses gateway for coding agents: browser sign-in, multiple accounts and daily check-in.",
+      "zh": "星驰（api.xingchiapi.com）OpenAI Responses 网关：浏览器点击登录、支持多账号、可每日签到。"
+    },
+    "maxConcurrency": 4,
+    "options": {
+      "historyPacking": true,
+      "presetTurnLimits": true,
+      "repackQuantum": 15,
+      "upstreamRecovery": false,
+      "autoProvisionKeys": false,
+      "probeToolCapabilities": false,
+      "codexAutoHandoff": false,
+      "codexAutoOpen": true
+    }
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  }
+}
