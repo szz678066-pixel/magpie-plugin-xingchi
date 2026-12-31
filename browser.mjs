@@ -33,7 +33,6 @@ export function browserArgs(profile, port, url) {
   return [
     `--user-data-dir=${profile}`,
     `--remote-debugging-port=${port}`,
-    "--remote-debugging-address=127.0.0.1",
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-sync",
