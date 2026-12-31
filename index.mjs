@@ -1360,6 +1360,7 @@ async function drainLottery(panelBase, token, ua, signal = AbortSignal.timeout(8
   let draws = 0
   let boxes = 0
   for (let i = 0; i < 20; i++) {
+    if (i > 0) await delay(1200 + Math.floor(Math.random() * 1300))
     let step
     try {
       step = await stepLottery(panelBase, token, ua, signal)
@@ -1958,16 +1959,32 @@ export const XingchiPlugin = async (input, options) => {
       },
       // 每日签到：面板的 /user/checkin，用网页会话令牌鉴权。
       async checkin(getAuth) {
-        const auth = await getAuth()
-        if (!apiKeyOf(auth)) return { outcome: "failed", message: "账号未登录" }
+        const auth = await getAuth().catch(() => null)
+        const tomorrowIso = new Date(nextBeijingMidnightMs() + 20 * 60 * 1000).toISOString()
+        const withMeta = (r) => {
+          const out = { ...(r || {}) }
+          if (!out.outcome || !["claimed", "done", "ineligible", "inactive", "captcha", "action_required", "failed"].includes(out.outcome)) out.outcome = "failed"
+          const parsed = out.until != null ? (typeof out.until === "number" ? out.until : Date.parse(out.until)) : NaN
+          const minHold = out.outcome === "failed" ? Date.now() + 60 * 60 * 1000 : Date.now() + 15 * 60 * 1000
+          if (!Number.isFinite(parsed) || parsed < minHold) {
+            out.until = new Date(minHold).toISOString()
+          } else {
+            out.until = new Date(parsed).toISOString()
+          }
+          // 面板会话失效绝不能把网关 API Key 判掉登录：expired 一律降级 kept
+          out.signIn = "kept"
+          return out
+        }
+        if (!apiKeyOf(auth)) return withMeta({ outcome: "ineligible", message: "账号未登录星驰网关" })
 
         const ua = pickUserAgent(null, userAgent)
         let token = String(panelTokenOf(auth) ?? "").trim()
         if (!token) {
-          return {
-            outcome: "ineligible",
-            message: "该账号只有 API Key，没有网页会话令牌。请改用「Xingchi 浏览器登录」登录，或在账号上重新添加「网页令牌」后可自动签到。",
-          }
+          return withMeta({
+            outcome: "action_required",
+            message: "当前仅存 API Key（无网页会话令牌）：请用「Xingchi 浏览器登录」重新登录一次即可自动每日签到。",
+            until: tomorrowIso,
+          })
         }
 
         const retryAfterSeconds = (res) => {
@@ -1982,24 +1999,24 @@ export const XingchiPlugin = async (input, options) => {
           const tag = `${res?.reason ?? ""} ${res?.code ?? ""} ${detail}`
           if (res?.status === 429 || /RATE_LIMIT|TOO_MANY|频繁|限流|请求过多/i.test(tag)) {
             const sec = Math.max(60, retryAfterSeconds(res))
-            return {
+            return withMeta({
               outcome: "failed",
               until: Date.now() + sec * 1000,
               message: `${prefix}被限流，请稍后重试：${detail || `HTTP ${res?.status || 429}`}`,
-            }
+            })
           }
           if (/captcha|turnstile|验证码|人机|human\s*verification/i.test(tag)) {
-            return {
+            return withMeta({
               outcome: "captcha",
               until: nextBeijingMidnightMs(),
               message: `签到需要完成人机验证/验证码，请到星驰面板网页手动签到：${detail}`.trim(),
-            }
+            })
           }
           if (res?.status === 403 && /无权|不满足|未绑定|forbidden|not\s*allowed|permission|eligib/i.test(detail)) {
-            return {
+            return withMeta({
               outcome: "ineligible",
               message: `该账号当前不满足签到条件：${detail || "HTTP 403"}`,
-            }
+            })
           }
           return null
         }
@@ -2018,23 +2035,23 @@ export const XingchiPlugin = async (input, options) => {
         if (state.status === 401) {
           const rt = String(refreshTokenOf(auth) ?? "").trim()
           if (!rt) {
-            return {
+            return withMeta({
               outcome: "failed",
               signIn: "kept",
               message: "网页会话已过期且缺少 refresh_token，无法自动续期。请重新用「Xingchi 浏览器登录」或重新添加「网页令牌」。",
-            }
+            })
           }
           let renewed
           try {
             renewed = await refreshPanelSession(panelBase, rt, ua)
           } catch (err) {
-            return {
+            return withMeta({
               outcome: "failed",
               signIn: "kept",
               ...(err?.invalidGrant
                 ? { message: "网页会话已过期且自动续期失败，请重新用「Xingchi 浏览器登录」登录或重新添加「网页令牌」。" }
                 : { until: Date.now() + 5 * 60 * 1000, message: `会话续期暂时失败（网络/限流抖动），稍后重试：${String(err?.message ?? err)}` }),
-            }
+            })
           }
           token = renewed.accessToken
           await persistPanelSession(input, auth, renewed)
@@ -2044,21 +2061,21 @@ export const XingchiPlugin = async (input, options) => {
             return { outcome: "failed", message: `无法访问面板：${String(err?.message ?? err)}` }
           }
           if (state.status === 401) {
-            return {
+            return withMeta({
               outcome: "failed",
               signIn: "kept",
               message: "续期后网页会话仍被拒绝，请重新用「Xingchi 浏览器登录」登录。",
-            }
+            })
           }
         }
 
         if (!state.ok) {
           const special = classifyFailure(state, "读取签到状态")
           if (special) return special
-          return {
+          return withMeta({
             outcome: "failed",
             message: `读取签到状态失败：${state.message ?? `HTTP ${state.status}`}`,
-          }
+          })
         }
 
         const status = state.data ?? {}
@@ -2072,7 +2089,7 @@ export const XingchiPlugin = async (input, options) => {
             const lottery = await drainLottery(panelBase, token, ua).catch(() => null)
             if (lottery?.message) result.message = `${result.message} · ${lottery.message}`
           } catch {}
-          return result
+          return withMeta(result)
         }
         if (status.claimed_today === true) {
           const total = typeof status.total_count === "number" ? status.total_count : undefined
@@ -2102,11 +2119,11 @@ export const XingchiPlugin = async (input, options) => {
           } catch {}
           const amount = claim.data?.amount ?? status.amount
           if (!confirmed) {
-            return {
+            return withMeta({
               outcome: "failed",
               until: Date.now() + 2 * 60 * 1000,
               message: "签到请求已提交但回读显示尚未领取，稍后重试",
-            }
+            })
           }
           const total = claim.data?.status?.total_count ?? readback?.data?.total_count ?? status.total_count
           return await finish({
@@ -2126,10 +2143,10 @@ export const XingchiPlugin = async (input, options) => {
         }
         const special = classifyFailure(claim, "签到")
         if (special) return special
-        return {
+        return withMeta({
           outcome: "failed",
           message: `签到失败：${claim.message ?? `HTTP ${claim.status}`}`,
-        }
+        })
       },
       // magpie 自己的钩子：账号的会话快过期时由 magpie 调，续期后由宿主合并写回当前账号槽位。
       // 面板令牌过期不影响网关请求，但签到要用，所以两者都要保住。
@@ -2145,13 +2162,11 @@ export const XingchiPlugin = async (input, options) => {
             pickUserAgent(null, userAgent),
           )
         } catch (err) {
-          if (err?.invalidGrant) {
-            const failure = new Error(String(err?.message ?? "面板 refresh_token 已失效"))
-            failure.signIn = "expired"
-            throw failure
-          }
-          // 429/5xx/网络抖动属于临时故障，绝不设 signIn:"expired"，宿主会保留登录稍后重试。
-          throw new Error(String(err?.message ?? err ?? "面板会话续期暂时失败"))
+          // 面板 refresh_token 失效只影响网页签到，不影响网关 API Key（auth.access）：
+          // 绝不设 signIn:"expired"，只返回普通续期失败由宿主退避重试，登录态保留。
+          const failure = new Error(String(err?.message ?? (err?.invalidGrant ? "面板 refresh_token 已失效" : "面板会话续期暂时失败")))
+          failure.signIn = "kept"
+          throw failure
         }
         const accountId = auth?.accountId
         return {
