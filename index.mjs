@@ -1,3 +1,4 @@
+import { pythonStreamFetch } from './lib/py_stream.mjs'
 // magpie / OpenCode provider plugin: 星驰 (api.xingchiapi.com)
 //
 // 三个网关特性必须在这里处理：
@@ -80,7 +81,7 @@ const UA_PRESETS = {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
-const CODEX_UA = "codex_cli_rs/0.178.0"
+const CODEX_UA = "codex-tui/0.180.0 (Windows 10.0.26300; x86_64) xterm-256color (codex_exec; 0.180.0)"
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -772,7 +773,7 @@ function hasCurrentCodexUserAgent(userAgent) {
 
 function requestUserAgent(model, current, override) {
   if (!requiresCodexClient(model)) return pickUserAgent(current, override)
-  return hasCurrentCodexUserAgent(current) ? current : CODEX_UA
+  return /^codex-tui\//i.test(String(current || "")) ? current : CODEX_UA
 }
 
 // 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
@@ -2324,7 +2325,26 @@ export const XingchiPlugin = async (input, options) => {
               let fetched
               try {
                 if (canRecover) signal?.throwIfAborted()
-                fetched = await fetch(input, { ...init, headers, body, redirect })
+                if (credentialAllowed) {
+                  // Xingchi blocks Bun's BoringSSL TLS fingerprint and requires interactive codex-tui UA + stream:true.
+                  const xUrl = typeof input === "string" ? input : (input?.url || String(input))
+                  if (/\/responses\/?$/.test(new URL(xUrl).pathname)) {
+                    let bodyText = typeof body === "string" ? body : (body != null ? new TextDecoder().decode(body) : "{}")
+                    let parsedBody = {}
+                    try { parsedBody = JSON.parse(bodyText || "{}") } catch {}
+                    const clientWantedStream = parsedBody.stream === true
+                    parsedBody.stream = true
+                    parsedBody.store = false
+                    if (parsedBody.previous_response_id !== undefined) delete parsedBody.previous_response_id
+                    headers.set("user-agent", requiresCodexClient(parsedBody.model || requestModel) ? CODEX_UA : headers.get("user-agent"))
+                    headers.set("originator", "codex-tui")
+                    fetched = await pythonStreamFetch(xUrl, Object.fromEntries(headers.entries()), new TextEncoder().encode(JSON.stringify(parsedBody)), { signal, wantStream: clientWantedStream })
+                  } else {
+                    fetched = await fetch(input, { ...init, headers, body, redirect })
+                  }
+                } else {
+                  fetched = await fetch(input, { ...init, headers, body, redirect })
+                }
               } catch (error) {
                 const failure = transportFailure(error)
                 if (await recover(failure)) continue
