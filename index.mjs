@@ -81,7 +81,16 @@ const UA_PRESETS = {
 
 const DEFAULT_UA_KEY = "opencode"
 const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
-const CODEX_UA = "codex-tui/0.180.0 (Windows 10.0.26300; x86_64) xterm-256color (codex_exec; 0.180.0)"
+// Official interactive Codex CLI identity: originator is "codex_cli_rs" and the
+// User-Agent starts with the same "codex_cli_rs/". Never include "codex_exec" —
+// that is Codex's non-interactive batch mode token, which Xingchi's gateway
+// rejects with 403 "本站 OpenAI 模型仅支持最新官方交互式编程客户端使用".
+const CODEX_ORIGINATOR = "codex_cli_rs"
+const CODEX_UA = "codex_cli_rs/0.180.0 (Windows 10.0.26300; x86_64) WindowsTerminal"
+// Fallback official interactive identity if a pool still refuses the CLI one:
+// Codex Desktop pairs originator "Codex Desktop" with the same prefix.
+const CODEX_DESKTOP_ORIGINATOR = "Codex Desktop"
+const CODEX_DESKTOP_UA = "Codex Desktop/0.180.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1026.10807)"
 
 // 文本模型的静态兜底清单（网关另有 gpt-image-* 图片模型，其生图接口对本账号未开通，故不暴露）。
 // context/output 取上游模型目录（https://models.dev/api.json，2026-11-20）中的总上下文/输出值。
@@ -771,9 +780,31 @@ function hasCurrentCodexUserAgent(userAgent) {
   return true
 }
 
+function cleanCodexUserAgent(current) {
+  const ua = String(current || "").trim()
+  // Keep a genuine interactive Codex UA, but reject any UA carrying the
+  // non-interactive codex_exec token or mismatched with the official families.
+  if (!/^codex(_cli_rs|-tui)\//i.test(ua)) return CODEX_UA
+  if (/codex_exec/i.test(ua)) return CODEX_UA
+  return ua
+}
+
 function requestUserAgent(model, current, override) {
   if (!requiresCodexClient(model)) return pickUserAgent(current, override)
-  return /^codex-tui\//i.test(String(current || "")) ? current : CODEX_UA
+  return cleanCodexUserAgent(current)
+}
+
+// Return matching { originator, user-agent } for an official interactive Codex
+// identity. Headers must satisfy: UA starts with originator + "/".
+function codexIdentityHeaders(headers, preferredOriginator) {
+  const ua = headers.get("user-agent") || ""
+  let orig = CODEX_ORIGINATOR
+  if (preferredOriginator) orig = preferredOriginator
+  else if (/^codex-tui\//i.test(ua)) orig = "codex-tui"
+  else if (/^codex desktop\//i.test(ua)) orig = CODEX_DESKTOP_ORIGINATOR
+  const chosenUa = orig === CODEX_DESKTOP_ORIGINATOR ? CODEX_DESKTOP_UA : cleanCodexUserAgent(ua)
+  headers.set("originator", orig)
+  headers.set("user-agent", chosenUa)
 }
 
 // 插件的 fetch 是宿主 RPC 转发，连接级失败会被折成一句 reqwest 措辞
@@ -2310,6 +2341,17 @@ export const XingchiPlugin = async (input, options) => {
             let uaRetried = false
             let transportRetried = false
             let turnRetried = false
+            // Pool-specific client-policy 403 self-heal: some upstream pools
+            // enforce stricter "official interactive client" checks. Retry with
+            // canonical codex_cli_rs then Codex Desktop identity before giving up.
+            const codexFallbacks = requiresCodexClient(requestModel)
+              ? [
+                  { originator: CODEX_ORIGINATOR, ua: CODEX_UA },
+                  { originator: CODEX_DESKTOP_ORIGINATOR, ua: CODEX_DESKTOP_UA },
+                ]
+              : []
+            let codexFallbackIdx = 0
+            let clientIdentity = null
             for (;;) {
               const sentHistory = scope ? JSON.parse(serialized).input : undefined
               const sentModels = countResponsesModelTurns(sentHistory)
@@ -2326,7 +2368,7 @@ export const XingchiPlugin = async (input, options) => {
               try {
                 if (canRecover) signal?.throwIfAborted()
                 if (credentialAllowed) {
-                  // Xingchi blocks Bun's BoringSSL TLS fingerprint and requires interactive codex-tui UA + stream:true.
+                  // Xingchi blocks Bun's BoringSSL TLS fingerprint and requires interactive Codex UA + stream:true.
                   const xUrl = typeof input === "string" ? input : (input?.url || String(input))
                   if (/\/responses\/?$/.test(new URL(xUrl).pathname)) {
                     let bodyText = typeof body === "string" ? body : (body != null ? new TextDecoder().decode(body) : "{}")
@@ -2336,8 +2378,9 @@ export const XingchiPlugin = async (input, options) => {
                     parsedBody.stream = true
                     parsedBody.store = false
                     if (parsedBody.previous_response_id !== undefined) delete parsedBody.previous_response_id
-                    headers.set("user-agent", requiresCodexClient(parsedBody.model || requestModel) ? CODEX_UA : headers.get("user-agent"))
-                    headers.set("originator", "codex-tui")
+                    if (requiresCodexClient(parsedBody.model || requestModel)) {
+                      codexIdentityHeaders(headers, clientIdentity?.originator)
+                    }
                     fetched = await pythonStreamFetch(xUrl, Object.fromEntries(headers.entries()), new TextEncoder().encode(JSON.stringify(parsedBody)), { signal, wantStream: clientWantedStream })
                   } else {
                     fetched = await fetch(input, { ...init, headers, body, redirect })
@@ -2423,6 +2466,26 @@ export const XingchiPlugin = async (input, options) => {
                 uaRetried = true
                 headers.set("user-agent", DEFAULT_UA)
                 if (res.body) await res.body.cancel().catch(() => {})
+                continue
+              }
+              // GPT/Codex client-policy 403 (e.g. "仅支持最新官方交互式编程客户端使用"):
+              // recover in-place without burning a fresh user turn or touching accounts.
+              if (
+                res.status === 403 &&
+                clientNotAllowed &&
+                !nonInteractiveClientRejected &&
+                !outputStarted &&
+                !incompleteError &&
+                !signal?.aborted &&
+                replayable &&
+                codexFallbackIdx < codexFallbacks.length
+              ) {
+                const cand = codexFallbacks[codexFallbackIdx++]
+                clientIdentity = cand
+                headers.set("user-agent", cand.ua)
+                headers.set("originator", cand.originator)
+                if (res.body) await res.body.cancel().catch(() => {})
+                await waitForRecovery(600, signal)
                 continue
               }
               if (scope && feedback !== undefined) {

@@ -11,17 +11,25 @@ import sys, os, ssl, http.client
 from urllib.parse import urlsplit
 
 def main():
-    url, hdr_file, body_file = sys.argv[1], sys.argv[2], sys.argv[3]
-    timeout = float(sys.argv[4]) if len(sys.argv) > 4 else 300.0
+    import json, base64
+    if sys.argv[2] == "-":
+        url = sys.argv[1]
+        timeout = float(sys.argv[3]) if len(sys.argv) > 3 else 300.0
+        raw_in = sys.stdin.buffer.read()
+        payload = json.loads(raw_in.decode("utf-8"))
+        hdrs = payload.get("headers") or {}
+        body = base64.b64decode(payload.get("body_b64") or "")
+    else:
+        url, hdr_file, body_file = sys.argv[1], sys.argv[2], sys.argv[3]
+        timeout = float(sys.argv[4]) if len(sys.argv) > 4 else 300.0
+        with open(hdr_file, "r", encoding="utf-8") as f:
+            hdrs = json.load(f)
+        with open(body_file, "rb") as f:
+            body = f.read()
     u = urlsplit(url)
     host = u.hostname
     port = u.port or (443 if u.scheme == "https" else 80)
     path = (u.path or "/") + (("?" + u.query) if u.query else "")
-    with open(hdr_file, "r", encoding="utf-8") as f:
-        import json
-        hdrs = json.load(f)
-    with open(body_file, "rb") as f:
-        body = f.read()
 
     # Clean hop-by-hop / proxy headers; force exact headers we need
     clean = {}
@@ -33,8 +41,11 @@ def main():
     clean["Accept-Encoding"] = "identity"
     clean["Connection"] = "close"
 
-    ctx = ssl.create_default_context()
-    conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+    if u.scheme == "http":
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    else:
+        ctx = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
     try:
         conn.request("POST", path, body=body, headers=clean)
         resp = conn.getresponse()
