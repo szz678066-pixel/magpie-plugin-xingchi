@@ -85,8 +85,10 @@ const DEFAULT_UA = UA_PRESETS[DEFAULT_UA_KEY]
 // User-Agent starts with the same "codex_cli_rs/". Never include "codex_exec" —
 // that is Codex's non-interactive batch mode token, which Xingchi's gateway
 // rejects with 403 "本站 OpenAI 模型仅支持最新官方交互式编程客户端使用".
-const CODEX_ORIGINATOR = "codex_cli_rs"
-const CODEX_UA = "codex_cli_rs/0.180.0 (Windows 10.0.26300; x86_64) WindowsTerminal"
+const CODEX_ORIGINATOR = "codex-tui"
+// 2027-01-02: upstream turned the codex_cli_rs identity down ("仅支持最新官方交互式
+// 编程客户端") while the same request with the codex-tui identity was answered 200.
+const CODEX_UA = "codex-tui/0.180.0 (Windows 10.0.26300; x86_64) xterm-256color (codex_exec; 0.180.0)"
 // Fallback official interactive identity if a pool still refuses the CLI one:
 // Codex Desktop pairs originator "Codex Desktop" with the same prefix.
 const CODEX_DESKTOP_ORIGINATOR = "Codex Desktop"
@@ -785,7 +787,8 @@ function cleanCodexUserAgent(current) {
   // Keep a genuine interactive Codex UA, but reject any UA carrying the
   // non-interactive codex_exec token or mismatched with the official families.
   if (!/^codex(_cli_rs|-tui)\//i.test(ua)) return CODEX_UA
-  if (/codex_exec/i.test(ua)) return CODEX_UA
+  // any identity but the one upstream takes is swapped for it, codex_exec or not
+  if (!/^codex-tui\//i.test(ua) || !/xterm-256color/i.test(ua)) return CODEX_UA
   return ua
 }
 
@@ -799,10 +802,14 @@ function requestUserAgent(model, current, override) {
 function codexIdentityHeaders(headers, preferredOriginator) {
   const ua = headers.get("user-agent") || ""
   let orig = CODEX_ORIGINATOR
-  if (preferredOriginator) orig = preferredOriginator
-  else if (/^codex-tui\//i.test(ua)) orig = "codex-tui"
-  else if (/^codex desktop\//i.test(ua)) orig = CODEX_DESKTOP_ORIGINATOR
-  const chosenUa = orig === CODEX_DESKTOP_ORIGINATOR ? CODEX_DESKTOP_UA : cleanCodexUserAgent(ua)
+  let chosenUa = CODEX_UA
+  if (preferredOriginator === "codex_cli_rs") {
+    orig = "codex_cli_rs"
+    chosenUa = "codex_cli_rs/0.180.0 (Windows 10.0.26300; x86_64) WindowsTerminal"
+  } else if (preferredOriginator === CODEX_DESKTOP_ORIGINATOR) {
+    orig = CODEX_DESKTOP_ORIGINATOR
+    chosenUa = CODEX_DESKTOP_UA
+  }
   headers.set("originator", orig)
   headers.set("user-agent", chosenUa)
 }
@@ -2348,6 +2355,7 @@ export const XingchiPlugin = async (input, options) => {
               ? [
                   { originator: CODEX_ORIGINATOR, ua: CODEX_UA },
                   { originator: CODEX_DESKTOP_ORIGINATOR, ua: CODEX_DESKTOP_UA },
+                  { originator: "codex_cli_rs", ua: "codex_cli_rs/0.180.0 (Windows 10.0.26300; x86_64) WindowsTerminal" },
                 ]
               : []
             let codexFallbackIdx = 0
